@@ -40,6 +40,8 @@ var TotalX509Requests uint64
 // x509RequestHandler handle requests for x509 clients
 func x509RequestHandler(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
+	// never trust identity headers supplied by the client
+	stripUntrustedHeaders(r.Header)
 	// increment requests counters
 	if r.Method == "GET" {
 		atomic.AddUint64(&TotalX509GetRequests, 1)

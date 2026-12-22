@@ -105,73 +105,22 @@ func RootCAs() *x509.CertPool {
 // global rootCAs
 var _rootCAs *x509.CertPool
 
-// VerifyPeerCertificate function provides custom verification of client's
-// certificate, see details
-// https://golang.org/pkg/crypto/tls/#example_Config_verifyPeerCertificate
-// https://www.example-code.com/golang/cert.asp
-// https://golang.org/pkg/crypto/x509/pkix/#Extension
+// VerifyPeerCertificate provides custom verification of the client's certificate
+// chain, including proxy certificates, see verifyClientChain. It fails closed.
 func VerifyPeerCertificate(certificates [][]byte, _ [][]*x509.Certificate) error {
 	if Config.Verbose > 1 {
 		log.Println("call custom tlsConfig.VerifyPeerCertificate")
 	}
-	certs := make([]*x509.Certificate, len(certificates))
-	for i, asn1Data := range certificates {
+	certs := make([]*x509.Certificate, 0, len(certificates))
+	for _, asn1Data := range certificates {
 		cert, err := x509.ParseCertificate(asn1Data)
 		if err != nil {
-			return errors.New("tls: failed to parse certificate from server: " + err.Error())
+			return errors.New("tls: failed to parse client certificate: " + err.Error())
 		}
-		if Config.Verbose > 1 {
-			log.Println("Issuer", cert.Issuer)
-			log.Println("Subject", cert.Subject)
-			log.Println("emails", cert.EmailAddresses)
-		}
-		// check validity of user certificate
-		tstamp := time.Now().Unix()
-		if cert.NotBefore.Unix() > tstamp || cert.NotAfter.Unix() < tstamp {
-			msg := fmt.Sprintf("Expired user certificate, valid from %v to %v\n", cert.NotBefore, cert.NotAfter)
-			return errors.New(msg)
-		}
-		// dump cert UnhandledCriticalExtensions
-		for _, ext := range cert.UnhandledCriticalExtensions {
-			if Config.Verbose > 1 {
-				log.Printf("Cetificate extension: %+v\n", ext)
-			}
-			continue
-		}
-		if len(cert.UnhandledCriticalExtensions) == 0 && cert != nil {
-			certs[i] = cert
-		}
+		certs = append(certs, cert)
 	}
-	if Config.Verbose > 1 {
-		log.Println("### number of certs", len(certs))
-		for _, cert := range certs {
-			if cert != nil {
-				log.Printf("issuer %v subject %v valid from %v till %v\n", cert.Issuer, cert.Subject, cert.NotBefore, cert.NotAfter)
-			}
-		}
-	}
-	opts := x509.VerifyOptions{
-		Roots:         _rootCAs,
-		Intermediates: x509.NewCertPool(),
-		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
-	}
-	if len(certs) > 0 && certs[0] != nil {
-		for _, cert := range certs[1:] {
-			opts.Intermediates.AddCert(cert)
-		}
-		_, err := certs[0].Verify(opts)
-		return err
-	}
-	for _, cert := range certs {
-		if cert == nil {
-			continue
-		}
-		_, err := cert.Verify(opts)
-		if err != nil {
-			return err
-		}
-	}
-	return nil
+	_, err := verifyClientChain(certs, _rootCAs, time.Now())
+	return err
 }
 
 // helper function to construct http server with TLS
@@ -445,65 +394,47 @@ func contains(list []string, value string) bool {
 	return false
 }
 
-// helper function to get user data from TLS request
+// helper function to get user data from TLS request. The identity is taken
+// only from the end-entity certificate of a fully validated chain.
 func getUserData(r *http.Request) map[string]interface{} {
 	userData := make(map[string]interface{})
-	mapMutex := sync.RWMutex{}
-	if r.TLS == nil {
-		if Config.Verbose > 2 {
-			log.Printf("HTTP request does not support TLS, %+v", r)
-		}
+	if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
 		return userData
 	}
-	certs := r.TLS.PeerCertificates
-	if Config.Verbose > 2 {
-		log.Printf("found %d peer certificates in HTTP request", len(certs))
-		log.Printf("HTTP request %+v", r)
-		log.Printf("HTTP request TLS %+v", r.TLS)
+	// do not rely on the handshake alone (e.g. middleware modes do not verify there)
+	cert, err := verifyClientChain(r.TLS.PeerCertificates, _rootCAs, time.Now())
+	if err != nil {
+		log.Println("client certificate chain rejected:", err)
+		return userData
 	}
-	for _, asn1Data := range certs {
-		cert, err := x509.ParseCertificate(asn1Data.Raw)
-		if err != nil {
-			log.Println("x509RequestHandler tls: failed to parse certificate from server: " + err.Error())
-			continue
-		}
-		if len(cert.UnhandledCriticalExtensions) > 0 {
-			if Config.Verbose > 2 {
-				log.Println("cert.UnhandledCriticalExtensions equal to", len(cert.UnhandledCriticalExtensions))
-			}
-			continue
-		}
-		dnParts := getDNParts(cert)
-		start := time.Now()
-		rec, err := cric.FindUser(dnParts)
-		if Config.Verbose > 1 {
-			log.Printf("found user %+v error=%v elapsed time %v\n", rec, err, time.Since(start))
-		}
-		if err == nil {
-			mapMutex.Lock()
-			userData["issuer"] = strings.Split(cert.Issuer.String(), ",")[0]
-			userData["Subject"] = strings.Split(cert.Subject.String(), ",")[0]
-			userData["name"] = rec.Name
-			userData["cern_upn"] = rec.Login
-			userData["cern_person_id"] = rec.ID
-			userData["auth_time"] = time.Now().Unix()
-			userData["exp"] = cert.NotAfter.Unix()
-			userData["email"] = cert.EmailAddresses
-			userData["roles"] = rec.Roles
-			userData["dn"] = rec.DN
-			userData["dns"] = rec.DNs
-			if len(rec.DNs) > 1 {
-				if dn := matchDN(cert.Subject.CommonName, rec.DNs); dn != "" {
-					userData["dn"] = dn
-				}
-			}
-			mapMutex.Unlock()
-			break
-		} else {
-			log.Println(err)
-			continue
+	dnParts := getDNParts(cert)
+	start := time.Now()
+	rec, err := cric.FindUser(dnParts)
+	if Config.Verbose > 1 {
+		log.Printf("found user %+v error=%v elapsed time %v\n", rec, err, time.Since(start))
+	}
+	if err != nil {
+		log.Println(err)
+		return userData
+	}
+	mapMutex := sync.RWMutex{}
+	userData["issuer"] = strings.Split(cert.Issuer.String(), ",")[0]
+	userData["Subject"] = strings.Split(cert.Subject.String(), ",")[0]
+	userData["name"] = rec.Name
+	userData["cern_upn"] = rec.Login
+	userData["cern_person_id"] = rec.ID
+	userData["auth_time"] = time.Now().Unix()
+	userData["exp"] = cert.NotAfter.Unix()
+	userData["email"] = cert.EmailAddresses
+	userData["roles"] = rec.Roles
+	userData["dn"] = rec.DN
+	userData["dns"] = rec.DNs
+	if len(rec.DNs) > 1 {
+		if dn := matchDN(cert.Subject.CommonName, rec.DNs); dn != "" {
+			userData["dn"] = dn
 		}
 	}
+	mapMutex.Unlock()
 	return userData
 }
 

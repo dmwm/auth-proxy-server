@@ -434,6 +434,7 @@ func rulesHandler(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
+	stripUntrustedHeaders(r.Header)
 	userData := getUserData(r)
 	mapMutex := sync.RWMutex{}
 	mapMutex.RLock()
