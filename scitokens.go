@@ -383,6 +383,7 @@ func scitokensServer() {
 		base = "/"
 	}
 	http.HandleFunc(base, func(w http.ResponseWriter, r *http.Request) {
+		stripUntrustedHeaders(r.Header)
 		_, err := validateJWT(w, r)
 		if err != nil {
 			handleError(w, r, fmt.Sprintf("%v", err), http.StatusForbidden)

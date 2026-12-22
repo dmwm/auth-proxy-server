@@ -400,6 +400,8 @@ func oauthCallbackHandler(w http.ResponseWriter, r *http.Request) {
 // to display or renew user tokens, respectively
 func oauthRequestHandler(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
+	// never trust identity headers supplied by the client
+	stripUntrustedHeaders(r.Header)
 	// increment GET/POST counters
 	if r.Method == "GET" {
 		atomic.AddUint64(&TotalOAuthGetRequests, 1)
